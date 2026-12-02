@@ -4,7 +4,7 @@
 $ErrorActionPreference = 'Stop'
 $path = Join-Path $PSScriptRoot '..' 'm365-license-check.cmd'
 $ast = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8), [ref]$null, [ref]$null)
-foreach ($name in 'Get-JsonObjectText', 'ConvertFrom-VNextDiagOutput') {
+foreach ($name in 'Get-JsonObjectText', 'ConvertFrom-VNextDiagOutput', 'Invoke-Diagnose') {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $fn) { throw "$name 정의를 찾지 못함" }
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -62,6 +62,29 @@ Check '표시된 개수와 읽은 개수가 다르면 판정 불가' {
 Check 'JSON이 깨져 있으면 판정 불가' {
     $r = ConvertFrom-VNextDiagOutput "vNext licenses found: 1`n{ Product: O365 }"
     Assert (-not $r.Parsed) '판정 불가여야 함'
+}
+
+# Invoke-Diagnose가 쓰는 환경 함수를 가짜로 바꿔 판정 결과만 본다
+function Write-Section([string]$Title) { }
+function Get-OfficeInstall { [pscustomobject]@{ Products = 'O365HomePremRetail'; SharedLicense = '0'; InstallPath = 'C:\x' } }
+function Get-SignedInAccounts { ,@() }
+function Find-VNextDiag([string]$InstallPath) { 'C:\x\vnextdiag.ps1' }
+
+Check '출력을 읽지 못하면 진단 결과는 unknown(초기화를 권하지 않음)' {
+    function script:Get-VNextLicenses([string]$DiagPath) { ConvertFrom-VNextDiagOutput 'Subscription licenses: 1' }
+    $state = Invoke-Diagnose 6>$null | Select-Object -Last 1
+    Assert ($state -eq 'unknown') "unknown이어야 함: $state"
+}
+Check '만료된 라이선스는 needs-reset' {
+    $expired = '{ "Product": "O365HomePremRetail", "LicenseState": "Licensed", "EntitlementStatus": "Provisioned", "NotAfter": "2020-01-01T00:00:00Z" }'
+    function script:Get-VNextLicenses([string]$DiagPath) { ConvertFrom-VNextDiagOutput "vNext licenses found: 1`n$expired" }
+    $state = Invoke-Diagnose 6>$null | Select-Object -Last 1
+    Assert ($state -eq 'needs-reset') "needs-reset이어야 함: $state"
+}
+Check '정상 라이선스는 ok' {
+    function script:Get-VNextLicenses([string]$DiagPath) { ConvertFrom-VNextDiagOutput "vNext licenses found: 1`n$license" }
+    $state = Invoke-Diagnose 6>$null | Select-Object -Last 1
+    Assert ($state -eq 'ok') "ok이어야 함: $state"
 }
 
 if ($failed) { Write-Host "$failed개 실패" -ForegroundColor Red; exit 1 }

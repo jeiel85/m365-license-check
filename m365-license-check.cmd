@@ -131,10 +131,11 @@ exit /b
         @(Get-Process -Name $OfficeProcs -ErrorAction SilentlyContinue)
     }
 
-    # 반환값: 'ok' | 'needs-reset' | 'other'
+    # 반환값: 'ok' | 'needs-reset' | 'unknown'(라이선스 상태를 판정하지 못함) | 'other'
     function Invoke-Diagnose {
         $findings = New-Object System.Collections.Generic.List[string]
         $needsReset = $false
+        $indeterminate = $false
 
         Write-Section 'Office 설치'
         $install = Get-OfficeInstall
@@ -168,6 +169,7 @@ exit /b
             $result = Get-VNextLicenses $diag
             $licenses = @($result.Licenses)
             if (-not $result.Parsed) {
+                $indeterminate = $true
                 Write-Host "Office 진단 도구의 출력을 읽지 못해 구독 라이선스 상태를 판정할 수 없습니다($($result.Reason))." -ForegroundColor Yellow
                 Write-Host 'Office 업데이트로 출력 형식이 바뀌었을 수 있습니다. 이 결과로는 캐시 초기화를 권하지 않습니다.'
                 $findings.Add('구독 라이선스 상태 판정 불가: Word의 파일 > 계정 화면에서 "구독 제품"과 계정이 맞게 표시되는지 직접 확인하세요.')
@@ -205,6 +207,7 @@ exit /b
         }
         foreach ($f in $findings) { Write-Host "- $f" -ForegroundColor Yellow }
         if ($needsReset) { return 'needs-reset' }
+        if ($indeterminate) { return 'unknown' }
         return 'other'
     }
 
@@ -263,7 +266,11 @@ exit /b
         if ($state -eq 'other' -and -not (Get-OfficeInstall)) { return }
 
         Write-Host ''
-        if ($state -eq 'needs-reset') {
+        if ($state -eq 'unknown') {
+            # 상태를 모르는 채로 캐시를 지우라고 권하지 않는다(위에서 '초기화를 권하지 않는다'고 안내함)
+            Write-Host '라이선스 상태를 판정하지 못해 초기화를 묻지 않고 마칩니다. Word의 파일 > 계정 화면을 먼저 확인해 주세요.'
+            $doReset = $false
+        } elseif ($state -eq 'needs-reset') {
             $doReset = Confirm-Yes '라이선스 캐시를 백업 후 초기화하고 새로 받을까요?'
         } else {
             Write-Host 'Word에 여전히 "정기 가입이 취소되었습니다"가 뜬다면 캐시 초기화로 새 라이선스를 받을 수 있습니다.'

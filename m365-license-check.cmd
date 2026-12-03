@@ -26,7 +26,7 @@ exit /b
 
 & {
     $ErrorActionPreference = 'Stop'
-    $Version      = '1.0.0'
+    $Version      = '1.0.1'
     $OfficeCommon = 'HKCU:\Software\Microsoft\Office\16.0\Common'
     $LicensingKey = "$OfficeCommon\Licensing"
     $OfficeLocal  = Join-Path $env:LOCALAPPDATA 'Microsoft\Office'
@@ -74,30 +74,68 @@ exit /b
     }
 
     # vnextdiag.ps1 -action list 출력의 "vNext licenses found" 구역에서 JSON 블록을 뽑는다.
+    # 텍스트에서 최상위 JSON 객체 { ... } 를 차례로 꺼낸다(중첩 객체·문자열 안의 괄호 고려).
+    function Get-JsonObjectText([string]$Text) {
+        $objects = New-Object System.Collections.Generic.List[string]
+        $depth = 0; $begin = -1; $inString = $false; $escaped = $false
+        for ($i = 0; $i -lt $Text.Length; $i++) {
+            $c = $Text[$i]
+            if ($inString) {
+                if ($escaped) { $escaped = $false }
+                elseif ($c -eq [char]'\') { $escaped = $true }
+                elseif ($c -eq [char]'"') { $inString = $false }
+                continue
+            }
+            if ($c -eq [char]'"' -and $depth -gt 0) { $inString = $true }
+            elseif ($c -eq [char]'{') { if ($depth -eq 0) { $begin = $i }; $depth++ }
+            elseif ($c -eq [char]'}' -and $depth -gt 0) {
+                $depth--
+                if ($depth -eq 0) { $objects.Add($Text.Substring($begin, $i - $begin + 1)) }
+            }
+        }
+        return ,$objects.ToArray()
+    }
+
+    # vnextdiag.ps1 -action list 출력에서 구독(vNext) 라이선스를 꺼낸다.
+    # Office 업데이트로 출력 형식이 바뀌어 읽지 못하면 Parsed = $false 를 돌려준다.
+    # (예전에는 이 경우 라이선스 0개로 보고 '구독 라이선스 없음'으로 잘못 판정할 수 있었다)
+    function ConvertFrom-VNextDiagOutput([string]$Raw) {
+        $start = $Raw.IndexOf('vNext licenses found')
+        if ($start -lt 0) {
+            return [pscustomobject]@{ Parsed = $false; Licenses = @(); Reason = "출력에서 'vNext licenses found' 구역을 찾지 못함" }
+        }
+        $section = $Raw.Substring($start)
+        $end = $section.IndexOf('Device licenses found')
+        if ($end -ge 0) { $section = $section.Substring(0, $end) }
+        $expected = $null
+        if ($section -match '^vNext licenses found\D{0,5}(\d+)') { $expected = [int]$Matches[1] }
+        $licenses = @(); $broken = 0
+        foreach ($json in (Get-JsonObjectText $section)) {
+            try { $licenses += ($json | ConvertFrom-Json) } catch { $broken++ }
+        }
+        if ($broken -gt 0) {
+            return [pscustomobject]@{ Parsed = $false; Licenses = $licenses; Reason = "라이선스 정보 $broken개를 읽지 못함" }
+        }
+        if ($null -ne $expected -and $expected -ne $licenses.Count) {
+            return [pscustomobject]@{ Parsed = $false; Licenses = $licenses; Reason = "표시된 개수($expected)와 읽은 개수($($licenses.Count))가 다름" }
+        }
+        return [pscustomobject]@{ Parsed = $true; Licenses = $licenses; Reason = '' }
+    }
+
     function Get-VNextLicenses([string]$DiagPath) {
         $raw = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiagPath -action list 2>&1 | Out-String
-        $section = $raw
-        $start = $raw.IndexOf('vNext licenses found')
-        if ($start -ge 0) {
-            $section = $raw.Substring($start)
-            $end = $section.IndexOf('Device licenses found')
-            if ($end -ge 0) { $section = $section.Substring(0, $end) }
-        }
-        $licenses = @()
-        foreach ($m in [regex]::Matches($section, '(?s)\{.*?\}')) {
-            try { $licenses += ($m.Value | ConvertFrom-Json) } catch { }
-        }
-        return ,$licenses
+        ConvertFrom-VNextDiagOutput $raw
     }
 
     function Get-RunningOffice {
         @(Get-Process -Name $OfficeProcs -ErrorAction SilentlyContinue)
     }
 
-    # 반환값: 'ok' | 'needs-reset' | 'other'
+    # 반환값: 'ok' | 'needs-reset' | 'unknown'(라이선스 상태를 판정하지 못함) | 'other'
     function Invoke-Diagnose {
         $findings = New-Object System.Collections.Generic.List[string]
         $needsReset = $false
+        $indeterminate = $false
 
         Write-Section 'Office 설치'
         $install = Get-OfficeInstall
@@ -128,8 +166,14 @@ exit /b
         Write-Section '구독 라이선스'
         $diag = Find-VNextDiag $install.InstallPath
         if ($diag) {
-            $licenses = Get-VNextLicenses $diag
-            if ($licenses.Count -eq 0) {
+            $result = Get-VNextLicenses $diag
+            $licenses = @($result.Licenses)
+            if (-not $result.Parsed) {
+                $indeterminate = $true
+                Write-Host "Office 진단 도구의 출력을 읽지 못해 구독 라이선스 상태를 판정할 수 없습니다($($result.Reason))." -ForegroundColor Yellow
+                Write-Host 'Office 업데이트로 출력 형식이 바뀌었을 수 있습니다. 이 결과로는 캐시 초기화를 권하지 않습니다.'
+                $findings.Add('구독 라이선스 상태 판정 불가: Word의 파일 > 계정 화면에서 "구독 제품"과 계정이 맞게 표시되는지 직접 확인하세요.')
+            } elseif ($licenses.Count -eq 0) {
                 Write-Host '이 PC에 받아 둔 구독 라이선스가 없습니다.' -ForegroundColor Yellow
                 $findings.Add('구독 라이선스를 아직 받지 않았습니다. Word를 열고 파일 > 계정에서 구독 계정으로 로그인하세요.')
             } else {
@@ -163,6 +207,7 @@ exit /b
         }
         foreach ($f in $findings) { Write-Host "- $f" -ForegroundColor Yellow }
         if ($needsReset) { return 'needs-reset' }
+        if ($indeterminate) { return 'unknown' }
         return 'other'
     }
 
@@ -221,7 +266,11 @@ exit /b
         if ($state -eq 'other' -and -not (Get-OfficeInstall)) { return }
 
         Write-Host ''
-        if ($state -eq 'needs-reset') {
+        if ($state -eq 'unknown') {
+            # 상태를 모르는 채로 캐시를 지우라고 권하지 않는다(위에서 '초기화를 권하지 않는다'고 안내함)
+            Write-Host '라이선스 상태를 판정하지 못해 초기화를 묻지 않고 마칩니다. Word의 파일 > 계정 화면을 먼저 확인해 주세요.'
+            $doReset = $false
+        } elseif ($state -eq 'needs-reset') {
             $doReset = Confirm-Yes '라이선스 캐시를 백업 후 초기화하고 새로 받을까요?'
         } else {
             Write-Host 'Word에 여전히 "정기 가입이 취소되었습니다"가 뜬다면 캐시 초기화로 새 라이선스를 받을 수 있습니다.'

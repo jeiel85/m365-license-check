@@ -41,3 +41,12 @@ OneDrive는 무료 5GB로도 동작하므로, OneDrive가 된다고 Office 라�
 ## 라이선스
 
 MIT. Microsoft와 관련 없는 비공식 도구이며, Microsoft 365·Word·OneDrive는 Microsoft Corporation의 상표입니다.
+
+## 테스트
+
+진단 도구(`vnextdiag.ps1`) 출력 파싱은 Office 없이도 확인할 수 있습니다. 출력 형식이 바뀌어 읽지 못하면 "라이선스 없음"이 아니라 "판정 불가"로 안내하고 초기화를 권하지 않습니다.
+
+```powershell
+pwsh -NoProfile -File tests/vnextdiag-parse.tests.ps1
+```
+
